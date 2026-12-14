@@ -698,8 +698,14 @@ class MT5Bridge:
 
     def close_ticket(self, ticket: int) -> dict:
         """Fecha uma posição específica pelo ticket, com preço arredondado p/ digits."""
+        try:
+            all_pos = self.positions(magic=None)
+        except Exception as e:
+            # não achou/leu => NÃO fecha às cegas (evita ordem oposta em netting)
+            return {"retcode": -1, "comment": f"posições ilegíveis: {e}",
+                    "code_text": "posições ilegíveis"}
         pos = None
-        for p in self.positions(magic=None):
+        for p in all_pos:
             if p["ticket"] == ticket:
                 pos = p
                 break
@@ -749,12 +755,19 @@ class MT5Bridge:
         esperam isso: sem o filtro o robô contava, alterava e FECHAVA posições
         manuais e de outros EAs. Passe explicitamente `magic=None` para ver
         todas (diagnóstico).
+
+        FAIL-CLOSED: se a leitura falhar, LANÇA a exceção — devolver [] faria o
+        robô achar "sem posição => pode abrir" e duplicar ordem com a conexão
+        caída.
         """
         try:
             pos = self._eval("mt5.positions_get()")
         except Exception as e:
             self.last_error = f"positions_get: {e}"
-            return []
+            raise ConnectionError(
+                f"não foi possível ler posições do MT5 ({e}) — "
+                "tratando como indisponível para não abrir duplicata"
+            ) from e
         if not pos:
             return []
         out = []

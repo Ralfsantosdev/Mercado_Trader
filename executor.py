@@ -37,11 +37,17 @@ from safety import (
 try:
     from pullback_liquidity_strategy import position_size_by_risk as _pls_size, risk_guard as _pls_risk_guard
     _PLS_SIZE_AVAILABLE = True
-except ImportError:
+except ImportError as _e:
+    # SEM este guard, daily-loss/losses-consecutivos/anti-pirâmide ficam OFF.
+    # Nunca pode ser silencioso — senão o robô opera "sem cinto" sem ninguém ver.
     _PLS_SIZE_AVAILABLE = False
     _pls_risk_guard = None
+    warn(f"pullback_liquidity_strategy indisponível ({_e}) — "
+         "risk_guard (daily-loss, losses consecutivos) DESATIVADO")
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "execution_state.json")
+# Pico de equity para o limite de drawdown (conta real/demo MT5)
+EQUITY_PEAK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".equity_peak.json")
 
 PIP_SIZE = 0.0001  # maioria dos pares; JPY usa 0.01 (ajustar se operar JPY)
 
@@ -526,35 +532,33 @@ class Mt5Broker(Broker):
         return pnl
 
     def get_positions(self) -> dict:
-        """Só posições do ROBOT_MAGIC — não mostra nem conta as manuais."""
+        """
+        Só posições do ROBOT_MAGIC — não mostra nem conta as manuais.
+
+        FAIL-CLOSED: falha ao ler LANÇA (não devolve {}) — um {} silencioso
+        diria "sem posição" e liberaria abertura com a conexão caída.
+        """
         m = self._mt5()
         out = {}
-        try:
-            if not m.initialize():
-                return out
-            for p in m.positions():
-                out[p["symbol"]] = {
-                    "side": p["side"],
-                    "entry": p["entry"],
-                    "sl": p["sl"],
-                    "tp": p["tp"],
-                    "size": p["volume"],
-                    "profit": p["profit"],
-                    "ticket": p["ticket"],
-                    "ts": "",
-                }
-        except Exception as e:
-            warn(f"get_positions: {e}")
+        if not m.initialize():
+            return out
+        for p in m.positions():  # ConnectionError se o MT5 não responder
+            out[p["symbol"]] = {
+                "side": p["side"],
+                "entry": p["entry"],
+                "sl": p["sl"],
+                "tp": p["tp"],
+                "size": p["volume"],
+                "profit": p["profit"],
+                "ticket": p["ticket"],
+                "ts": "",
+            }
         return out
 
     def positions_for(self, symbol: str) -> list:
-        """Posições do robô num símbolo específico (formato MT5)."""
-        try:
-            m = self._mt5()
-            return [p for p in m.positions() if p["symbol"] == mt5_symbol(symbol)]
-        except Exception as e:
-            warn(f"positions_for: {e}")
-            return []
+        """Posições do robô num símbolo específico (formato MT5). FAIL-CLOSED."""
+        m = self._mt5()
+        return [p for p in m.positions() if p["symbol"] == mt5_symbol(symbol)]
 
     # ------------------------------------------------- risco / proteções
     def _daily_risk(self, m, equity: float) -> tuple:
@@ -578,6 +582,30 @@ class Mt5Broker(Broker):
             elif p > 0:
                 break
         return daily_pnl_pct, consecutive, ""
+
+    def _update_equity_peak(self, equity: float) -> tuple:
+        """
+        (peak, drawdown_pct) — atualiza o pico de equity e devolve o
+        drawdown atual em % desde esse pico. Persiste em .equity_peak.json.
+        """
+        peak = 0.0
+        try:
+            data = load_json(EQUITY_PEAK_FILE, {})
+            if isinstance(data, dict):
+                peak = float(data.get("peak") or 0.0)
+        except Exception:
+            peak = 0.0
+        if equity > peak:
+            peak = equity
+            try:
+                atomic_write_json(EQUITY_PEAK_FILE, {
+                    "peak": peak,
+                    "updated": datetime.now().isoformat(),
+                })
+            except Exception as e:
+                warn(f"equity_peak: falha ao gravar ({e}) — seguindo com peak em memória")
+        dd_pct = ((peak - equity) / peak * 100.0) if peak > 0 else 0.0
+        return peak, max(dd_pct, 0.0)
 
     def _trailing(self, m, pos: dict, live: float, trailing_stop_pips: float,
                   pip_size: float, point: float) -> Optional[str]:
@@ -694,15 +722,17 @@ class Mt5Broker(Broker):
         if equity <= 0:
             return "❌ Equity inválido na conta — sessão de trading inativa."
 
-        # limite diário de perda + sequência de losses (fail-safe)
+        # limite diário de perda + sequência de losses + drawdown (fail-safe)
         daily_pct, consec, blocked = self._daily_risk(m, equity)
         if blocked:
             return f"🛡️ Entrada bloqueada: {blocked}"
+        _peak, dd_pct = self._update_equity_peak(equity)
         if _pls_risk_guard:
             ok_g, reason_g = _pls_risk_guard(
                 current_daily_pnl_pct=daily_pct,
                 consecutive_losses=consec,
                 has_open_position=current_open > 0,
+                current_drawdown_pct=dd_pct,
             )
             if not ok_g:
                 if reason_g == "daily_loss_limit":
@@ -711,6 +741,14 @@ class Mt5Broker(Broker):
                     disable_trading(f"limite diário de perda atingido ({daily_pct:.2f}%)")
                     return (f"🛑 LIMITE DIÁRIO DE PERDA ({daily_pct:.2f}%): trading "
                             f"DESATIVADO em {os.path.basename(KILL_SWITCH_FILE)}")
+                if reason_g == "max_drawdown_limit":
+                    # corte permanente sobre o pico — recuperar exige decisão humana
+                    disable_trading(
+                        f"drawdown máximo atingido ({dd_pct:.2f}% desde o pico {_peak:.2f})"
+                    )
+                    return (f"🛑 DRAWDOWN MÁXIMO ({dd_pct:.2f}% desde o pico "
+                            f"{_peak:.2f}): trading DESATIVADO em "
+                            f"{os.path.basename(KILL_SWITCH_FILE)}")
                 return f"🛡️ Entrada bloqueada: {reason_g}"
 
         if not (atr and atr > 0):
@@ -772,7 +810,10 @@ class Mt5Broker(Broker):
         if not ok:
             return {"error": why}
         ai = m.account_info()
-        pos = m.positions()  # só do robô
+        try:
+            pos = m.positions()  # só do robô — falha vira error, não "0 posições"
+        except Exception as e:
+            return {"error": f"posições indisponíveis: {e}"}
         balance = float(ai.get("balance") or 0.0)
         equity = float(ai.get("equity") or 0.0)
 

@@ -5,8 +5,9 @@
 # Forçar notificação:      ./run_trader.sh --force
 #
 # Segurança:
-#   - flock no MESMO arquivo usado pelo Python (safety.execution_lock):
-#     run_alerts.sh, run_trader.sh e o app disputam um único executor.
+#   - lock exclusivo: só a camada Python (safety.execution_lock) trava o
+#     executor. NÃO usar flock no shell no MESMO arquivo — o filho herdaria o
+#     fd e o Python nunca conseguiria o lock (deadlock com o próprio cron).
 #   - kill-switch (TRADING_DISABLED) é checado dentro de alerts.py.
 #   - rotação de log: sem ela /tmp/trader.log crescia sem limite e era inundado
 #     por warnings do Streamlit.
@@ -14,7 +15,6 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 
-LOCKFILE="/tmp/mercado_trader.exec.lock"
 LOG="/tmp/trader.log"
 MAXLOG=$((2 * 1024 * 1024))   # 2 MB
 
@@ -28,13 +28,9 @@ if [[ -f "$LOG" ]] && (( $(stat -c%s "$LOG" 2>/dev/null || echo 0) > MAXLOG )); 
     mv -f "$LOG" "${LOG}.1" 2>/dev/null || true
 fi
 
-# lock não-bloqueante: se outro executor está rodando, este tick pula fora
-# (não enfileira ordem atrasada nem duplica).
-exec 9>"$LOCKFILE"
-if ! flock -n 9; then
-    echo "[$(date '+%F %T')] skip: outro executor ativo" >> "$LOG"
-    exit 0
-fi
+# lock exclusivo é feito por safety.execution_lock dentro de alerts.py
+# (blocking=True). Aqui NÃO pegamos flock: o filho herdaria o fd e o Python
+# nunca conseguiria o lock no mesmo arquivo.
 
 /usr/bin/python3 alerts.py \
     --check --execute \

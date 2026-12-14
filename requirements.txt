@@ -1,12 +1,24 @@
-streamlit>=1.60.0
-yfinance>=1.5.0
-pandas>=2.0.0
-numpy>=1.24.0
-plotly>=6.0.0
-scikit-learn>=1.3.0
-google-genai>=1.0.0
-openai>=1.40.0
+# Ambiente validado: Python 3.8.10 local + Python 3.11 Docker.
+# Versões = as que estão instaladas e passam nos testes (test_pipeline +
+# test_realtime + pytest). NÃO suba os mínimos antigos (streamlit>=1.60,
+# yfinance>=1.5) — quebram o Python 3.8 e o app que hoje funciona.
+#
+# Instalar: pip install -r requirements.txt
+
+streamlit>=1.40.0,<1.41.0
+yfinance>=0.2.61,<0.3
+pandas>=2.0.0,<2.1
+numpy>=1.24.0,<1.25
+plotly>=6.0.0,<7
+scikit-learn>=1.3.0,<1.4
+openai>=1.40.0,<2
 # Ponte RPyC para o MetaTrader 5 sob Wine (mt5_bridge.py).
 # Sem este pacote o import falha, available() devolve False em silêncio e o
 # sistema inteiro roda achando que "MT5 indisponível" para sempre.
-rpyc>=5.0.0
+rpyc>=5.0.0,<7
+# generate_secrets.py (entrypoint do Docker) — fallback se ausente no streamlit
+toml>=0.10.2
+
+# Opcional — só se usar o parecer LLM Gemini na sidebar (default DESLIGADO).
+# O provedor openai acima já cobre o caminho OpenAI.
+# google-genai>=1.0.0

@@ -436,8 +436,8 @@ else:
 vol_profile_on = st.sidebar.checkbox("📊 Perfil de Volume (Profit Pro)", value=(trigger_mode == "pullback_liquidity"))
 
 st.sidebar.caption(
-    "Fonte: **AwesomeAPI** em tempo real (chave em `.streamlit/secrets.toml`) "
-    "ou **Yahoo Finance (yfinance)**. Troca em 1 linha em `data_provider.py`."
+    "Fonte de dados: MT5 (padrão), AwesomeAPI ou Yahoo Finance — "
+    "selecionável no topo da barra lateral."
 )
 
 
@@ -568,7 +568,16 @@ def render_main():
             if mt5_block_msg:
                 st.warning(f"🛡️ Entrada bloqueada ao vivo: {mt5_block_msg}")
         else:
-            st.caption("⚠️ Filtro MT5 pedido, mas o bridge não está rodando — confirmação ao vivo desligada.")
+            # FAIL-CLOSED: filtro pedido mas sem cotação => zera o sinal.
+            # O caption antigo ("confirmação desligada") liberava entrada sem gate.
+            mt5_block_msg = ("cotação MT5 indisponível — filtro de spread/volume "
+                             "exige confirmação ao vivo; sinal bloqueado")
+            st.warning(f"🛡️ {mt5_block_msg}")
+            if "Signal" in df.columns and len(df) > 0:
+                df = df.copy()
+                _blk_ai = signal_index(df, trigger_mode)
+                df.loc[df.index[_blk_ai], "Signal"] = 0
+                df.attrs["signal_block_msg"] = mt5_block_msg
 
     # Bloqueio por regime de volatilidade (percentil extremo / chop)
     _vol_block_msg = df.attrs.get("vol_block_msg", "") or ""
@@ -872,7 +881,7 @@ def render_main():
     if "Market_Zone" in df.columns:
         current_zone = df["Market_Zone"].iloc[-1]
         zone_emoji = "⚖️" if current_zone == "EQUILIBRIO" else "🚀" if current_zone == "DESEQUILIBRIO" else "⚡"
-        zone_label = "EQUILÍBRIO (lateral)" if current_zone == "EQUILIBRIO" else "DESEquilíbrio (tendência)" if current_zone == "DESEquilIBRIO" else "TRANSIÇÃO"
+        zone_label = "EQUILÍBRIO (lateral)" if current_zone == "EQUILIBRIO" else "DESEQUILÍBRIO (tendência)" if current_zone == "DESEQUILIBRIO" else "TRANSIÇÃO"
         st.metric(f"{zone_emoji} Estado do Mercado", current_zone, zone_label)
 
     # ------------------------------------------------- Volatilidade precisa

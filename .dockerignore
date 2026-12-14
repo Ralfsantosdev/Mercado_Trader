@@ -6,8 +6,19 @@ execution_state.json
 alert_state.json
 journal_state.json
 .watchdog_state.json
+.equity_peak.json
 .streamlit/secrets.toml
 secrets.toml
 .env
 Dockerfile
 .dockerignore
+# nunca embutir na imagem:
+TRADING_DISABLED
+robot.pid
+.mcp.json
+.codex/
+.github/
+tests/
+docs/
+test_pipeline.py
+test_realtime.py

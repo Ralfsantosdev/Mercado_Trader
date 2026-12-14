@@ -92,6 +92,9 @@ class PullbackLiquidityConfig:
     daily_loss_limit_pct: float = 1.00     # Limite de perda diária acumulada
     max_consecutive_losses: int = 2        # Pausa após 2 losses seguidos
     cooldown_bars: int = 3                 # Candles de cooldown após loss
+    # Drawdown sobre o pico de equity (corte permanente até reativar manual).
+    # 0 = desligado. Protege o saldo acumulado em dias/semans, não só o dia.
+    max_drawdown_pct: float = 5.0
 
 
 @dataclass
@@ -497,12 +500,14 @@ def risk_guard(
     consecutive_losses: int,
     has_open_position: bool,
     cfg: Optional[PullbackLiquidityConfig] = None,
+    current_drawdown_pct: float = 0.0,
 ) -> tuple[bool, str]:
     """
     Guarda de risco que bloqueia novas entradas quando:
       - Já existe posição aberta (sem pirâmide).
       - Perda diária acumulada atingiu o limite.
       - Sequência de losses consecutivos atingiu o limite (pausa obrigatória).
+      - Drawdown desde o pico de equity atingiu `max_drawdown_pct` (se > 0).
 
     Retorna (permitido: bool, motivo: str).
     """
@@ -514,5 +519,7 @@ def risk_guard(
         return False, "daily_loss_limit"
     if consecutive_losses >= cfg.max_consecutive_losses:
         return False, "consecutive_loss_limit"
+    if cfg.max_drawdown_pct > 0 and current_drawdown_pct >= cfg.max_drawdown_pct:
+        return False, "max_drawdown_limit"
 
     return True, "ok"

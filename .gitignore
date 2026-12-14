@@ -20,7 +20,9 @@ execution_state.json
 alert_state.json
 journal_state.json
 .watchdog_state.json
+.equity_peak.json
 robot.pid
+TRADING_DISABLED
 *.log
 *.log.*
 

@@ -79,6 +79,7 @@ def _process_running(pattern: str) -> bool:
 
 def _cooldown_ok(key: str, cooldown: int) -> bool:
     import json
+    from safety import atomic_write_json
     state = {}
     try:
         with open(HEARTBEAT_FILE) as f:
@@ -90,10 +91,9 @@ def _cooldown_ok(key: str, cooldown: int) -> bool:
         return False
     state[key] = time.time()
     try:
-        with open(HEARTBEAT_FILE, "w") as f:
-            json.dump(state, f)
-    except Exception:
-        pass
+        atomic_write_json(HEARTBEAT_FILE, state)
+    except Exception as e:
+        warn(f"watchdog: falha ao gravar estado ({e}) — cooldown pode resetar")
     return True
 
 
@@ -102,17 +102,47 @@ def _notify(msg: str, key: str, cooldown: int = RESTART_COOLDOWN_S) -> None:
         send_telegram(msg)
 
 
-def check_naked_positions(m, problems: list) -> None:
-    """Posição aberta com SL=0 e TP=0 = exposição sem proteção nenhuma."""
+def check_naked_positions(m, problems: list, actions: list, dry_run: bool = False) -> None:
+    """
+    Posição aberta com SL=0 e TP=0 = exposição sem proteção nenhuma.
+    CORTA de verdade (fecha a mercado) — com cooldown por ticket para não
+    repetir o mesmo fechamento a cada minuto se o MT5 recusar.
+    """
     try:
-        for p in m.positions():
-            if float(p.get("sl") or 0) <= 0 and float(p.get("tp") or 0) <= 0:
-                problems.append(
-                    f"⚠️ Posição NUA {p['symbol']} ticket {p['ticket']} "
-                    f"({p['volume']} lot, entrada {p['entry']}) sem SL e sem TP."
-                )
+        positions = m.positions()
     except Exception as e:
         problems.append(f"não consegui listar posições: {e}")
+        return
+    for p in positions:
+        if float(p.get("sl") or 0) > 0 or float(p.get("tp") or 0) > 0:
+            continue
+        ticket = p["ticket"]
+        cooldown_key = f"naked_close_{ticket}"
+        problems.append(
+            f"⚠️ Posição NUA {p['symbol']} ticket {ticket} "
+            f"({p['volume']} lot, entrada {p['entry']}) sem SL e sem TP."
+        )
+        if dry_run:
+            continue
+        if not _cooldown_ok(cooldown_key, RESTART_COOLDOWN_S):
+            actions.append(f"fechamento do ticket {ticket} em cooldown")
+            continue
+        try:
+            r = m.close_ticket(ticket)
+            if r.get("retcode") == 10009:
+                actions.append(f"FECHOU posição nua {p['symbol']} ticket {ticket}")
+                _notify(
+                    f"✂️ Watchdog fechou posição NUA {p['symbol']} ticket {ticket} "
+                    f"({p['volume']} lot @ {p['entry']}) — sem SL/TP.",
+                    f"naked_closed_{ticket}", cooldown=0,
+                )
+            else:
+                problems.append(
+                    f"não consegui fechar ticket {ticket}: "
+                    f"{r.get('comment')} [{r.get('code_text')}]"
+                )
+        except Exception as e:
+            problems.append(f"erro ao fechar ticket {ticket}: {e}")
 
 
 def main() -> int:
@@ -147,7 +177,8 @@ def main() -> int:
         if not ok:
             problems.append(f"MT5 não pronto: {why}")
         else:
-            check_naked_positions(m, problems)
+            check_naked_positions(m, problems, actions,
+                                  dry_run=args.dry_run or args.check)
             mode = m.account_mode()
             if mode not in ("demo", "real", "contest"):
                 problems.append(f"modo de conta inválido: {mode}")

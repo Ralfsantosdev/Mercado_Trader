@@ -471,6 +471,41 @@ def test_live_confirmation_uses_tick_freshness_not_day_volume():
     assert "fechado" in (r2.attrs.get("signal_block_msg") or "")
 
 
+def test_max_drawdown_blocks_and_risk_guard():
+    """Drawdown desde o pico de equity bloqueia entrada (fail-safe)."""
+    from pullback_liquidity_strategy import risk_guard, PullbackLiquidityConfig
+    from executor import Mt5Broker, EQUITY_PEAK_FILE
+    import tempfile
+
+    cfg = PullbackLiquidityConfig(max_drawdown_pct=5.0)
+    ok, _ = risk_guard(0.0, 0, False, cfg=cfg, current_drawdown_pct=4.9)
+    assert ok, "drawdown abaixo do limite não deveria bloquear"
+    ok, reason = risk_guard(0.0, 0, False, cfg=cfg, current_drawdown_pct=5.0)
+    assert not ok and reason == "max_drawdown_limit", \
+        f"drawdown no limite deveria bloquear, got ({ok}, {reason})"
+
+    # pico persistido: equity caiu 10% → bloqueia
+    with tempfile.TemporaryDirectory() as d:
+        peak_path = os.path.join(d, ".equity_peak.json")
+        import executor as _ex
+        old = _ex.EQUITY_PEAK_FILE
+        try:
+            _ex.EQUITY_PEAK_FILE = peak_path
+            from safety import atomic_write_json
+            atomic_write_json(peak_path, {"peak": 10000.0})
+            b = Mt5Broker(bridge=types.SimpleNamespace())
+            peak, dd = b._update_equity_peak(9000.0)
+            assert peak == 10000.0 and abs(dd - 10.0) < 1e-6, \
+                f"peak={peak} dd={dd}"
+            ok, reason = risk_guard(0.0, 0, False, cfg=cfg, current_drawdown_pct=dd)
+            assert not ok and reason == "max_drawdown_limit"
+            # equity nova máxima sobe o pico
+            peak2, dd2 = b._update_equity_peak(11000.0)
+            assert peak2 == 11000.0 and dd2 == 0.0, f"peak2={peak2} dd2={dd2}"
+        finally:
+            _ex.EQUITY_PEAK_FILE = old
+
+
 if __name__ == "__main__":
     print("\n== Regressões das correções para conta real ==")
     check("índice do sinal = candle FECHADO (-2) no PLS", test_signal_index_is_minus2)
@@ -490,6 +525,7 @@ if __name__ == "__main__":
     check("modo da conta lê ACCOUNT_TRADE_MODE certo (2=REAL)", test_account_mode_reads_trade_mode_correctly)
     check("auto-detect de pip alcançável (cron entende ouro)", test_pip_autodetect_is_reachable_from_check_signal)
     check("tick fresco > volume reportado (fechado de verdade)", test_live_confirmation_uses_tick_freshness_not_day_volume)
+    check("drawdown máximo bloqueia e atualiza pico", test_max_drawdown_blocks_and_risk_guard)
 
     print()
     if FAILED:

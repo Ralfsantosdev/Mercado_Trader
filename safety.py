@@ -68,11 +68,15 @@ def trading_allowed() -> tuple:
 
 # ─────────────────────────────────────────────────────────────────── lock
 def _try_lock(fd) -> bool:
+    """True se OBTIVEMOS o lock; False se está ocupado por outro processo."""
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
     except OSError as e:
-        return e.errno in (errno.EAGAIN, errno.EACCES)
+        # EAGAIN/EACCES = outro processo segura o lock => NÃO obtivemos.
+        if e.errno in (errno.EAGAIN, errno.EACCES):
+            return False
+        raise
 
 
 @contextmanager

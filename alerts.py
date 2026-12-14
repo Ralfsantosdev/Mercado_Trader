@@ -84,8 +84,10 @@ def send_test_alert() -> str:
     return "❌ Falha ao enviar. Confira telegram_token/telegram_chat no secrets.toml."
 
 
-# Estado do último erro notificado — evita inundar o Telegram repedindo o
+# Estado do último erro notificado — evita inundar o Telegram repetindo o
 # mesmo erro a cada 5 min do cron (mesma ideia do dedup de sinal).
+# Persiste em alert_state.json: cron/watchdog são processos NOVOS a cada
+# execução, então só memória nunca aplicava o cooldown entre eles.
 _LAST_ERROR = {"msg": "", "ts": ""}
 
 
@@ -93,20 +95,31 @@ def notify_error(message: str, cooldown_s: int = 1800) -> bool:
     """
     Envia FALHA operacional ao Telegram (antes tudo ia só pra /tmp/*.log, com o
     stdout do cron indo pra /dev/null — dava pra ficar dias sem operar sem ver
-    nada). Deduplica por mensagem durante `cooldown_s`.
+    nada). Deduplica por mensagem durante `cooldown_s`, com estado em disco
+    para valer entre processos (cron × watchdog × loop contínuo).
     """
     if not configured():
         return False
-    if _LAST_ERROR["msg"] == message:
+    state = _load_state()
+    last = state.get("_last_error") or {}
+    last_msg = str(last.get("msg") or "")
+    last_ts = str(last.get("ts") or "")
+    if last_msg == message:
         return False
-    try:
-        elapsed = (datetime.now() - datetime.fromisoformat(_LAST_ERROR["ts"])).total_seconds()
-        if elapsed < cooldown_s:
-            return False
-    except Exception:
-        pass
+    if last_ts:
+        try:
+            elapsed = (datetime.now() - datetime.fromisoformat(last_ts)).total_seconds()
+            if elapsed < cooldown_s:
+                return False
+        except Exception:
+            pass
     ok = send_telegram(f"🚨 *ERRO DO ROBÔ*\n{message}")
     if ok:
+        state["_last_error"] = {
+            "msg": message,
+            "ts": datetime.now().isoformat(),
+        }
+        _save_state(state)
         _LAST_ERROR["msg"] = message
         _LAST_ERROR["ts"] = datetime.now().isoformat()
     return ok
@@ -344,6 +357,8 @@ def check_signal(symbol: str = "EUR-USD", interval: str = "15m", days: int = 30,
                 warn(f"não consegui detectar o fuso do servidor MT5 ({e}) — usando offset 0")
 
     # Filtro de confirmação ao vivo (spread/tick) — antes só existia no app.
+    # FAIL-CLOSED: se o gate está ligado (max_spread/min_tick > 0) e não há
+    # cotação, NÃO opera — seguir sem filtro ignoraria o limite de spread.
     _live_quote = None
     if max_spread_pips > 0 or min_tick_volume > 0:
         try:
@@ -355,6 +370,18 @@ def check_signal(symbol: str = "EUR-USD", interval: str = "15m", days: int = 30,
         except Exception as e:
             warn(f"confirmação ao vivo indisponível: {e}")
             _live_quote = None
+        if _live_quote is None:
+            _block = ("cotação ao vivo indisponível — "
+                      f"gate de spread/volume ({max_spread_pips}p/{min_tick_volume}) "
+                      "exige confirmação; entrada bloqueada")
+            if execute:
+                return f"🛑 {_block}"
+            # sem execução: zera o sinal para o alerta não parecer operável
+            df_attrs_block = _block
+        else:
+            df_attrs_block = None
+    else:
+        df_attrs_block = None
 
     try:
         df = get_provider(source=source, api_key=api_key or None).get_ohlcv(
@@ -399,6 +426,11 @@ def check_signal(symbol: str = "EUR-USD", interval: str = "15m", days: int = 30,
     # O PLS grava em -2 (candle fechado); ler -1 devolve sempre 0 = robô no-op.
     ai = signal_index(df, trigger_mode)
     last_signal = int(df["Signal"].iloc[ai])
+    # gate fail-closed sem cotação: zera o sinal e registra o motivo
+    if df_attrs_block and last_signal != 0:
+        df.loc[df.index[ai], "Signal"] = 0
+        last_signal = 0
+        df.attrs["signal_block_msg"] = df_attrs_block
     last_close = float(df["Close"].iloc[ai])
     last_atr = float(df["ATR"].iloc[ai]) if pd.notna(df["ATR"].iloc[ai]) else 0.0
     last_adx = float(df["ADX"].iloc[ai]) if "ADX" in df.columns and pd.notna(df["ADX"].iloc[ai]) else 0.0

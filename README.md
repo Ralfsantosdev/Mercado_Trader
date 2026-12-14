@@ -20,13 +20,15 @@ Leia o expander "⚠️ Leia antes de operar com dinheiro real" dentro do app.
 
 ## Mudanças importantes (v4)
 
-### ✋ Inteligência Artificial (IA narrativa) DESLIGADA
-A chamada à API OpenAI (parecer narrativo) foi **removida por decisão do
-usuário** para não gerar custo de tokens:
-- `llm_parecer()` em `ai_analysis.py` agora é um no-op que **nunca** chama a API.
+### ✋ Inteligência Artificial (IA narrativa) DESLIGADA POR PADRÃO
+O parecer narrativo do LLM é **opcional e desligado** (checkbox da sidebar,
+`value=False`):
+- Sem chave de API ou com o checkbox desligado, `llm_parecer()` **não chama**
+  nenhuma API.
+- Se você ligar o checkbox e informar uma chave, a chamada **ocorre** (gasta
+  tokens do Gemini/OpenAI — escolha na sidebar).
 - As métricas **locais** (Monte Carlo, VaR, P(TP/SL)) continuam rodando 100%
-  offline, sem custo.
-- A sidebar do app inicia com a análise de risco IA **desligada**.
+  offline, sem custo, com o checkbox de estatística local.
 
 ## Fonte de dados: AwesomeAPI (tempo real)
 
@@ -242,7 +244,8 @@ Além dos alertas, o cron pode **executar os sinais automaticamente no MT5**
 Avisos:
 - Só executa quando há **sinal + MT5 disponível + kill-switch ligado**; sinal
   neutro não faz nada.
-- `watchdog.py` roda a cada minuto no cron e reinicia MT5/dashboard se caírem.
+- `robot_watchdog.py` roda a cada minuto no cron e reinicia MT5/dashboard se
+  caírem (fecha também posições sem SL/TP).
 - Acompanhe o log e o terminal MT5. Remova a linha do cron para desligar o robô.
 
 ### 💸 Execução ao vivo em modo demo (paper trading)
@@ -257,9 +260,9 @@ O dashboard pode executar os sinais **direto na conta logada do MT5** (sua
 conta atual é demo Pepperstone). No Linux o MT5 roda sob Wine, então usamos um
 bridge RPyC:
 
-1. Instale o cliente bridge e baixe o binário do servidor:
+1. Baixe o binário do servidor bridge (o client RPyC do projeto **não** usa o
+   pacote PyPI `mt5linux`, que exige Python 3.12):
    ```bash
-   pip install mt5linux          # só para o binário; o client é substituído
    # baixe o mt5server.exe da última release e salve em ~/.local/share/mt5linux/
    # https://github.com/lucas-campagna/mt5linux/releases
    ```
@@ -305,14 +308,15 @@ python3 safety.py status        # ver se está ligado
 python3 safety.py disable "vou revisar a estratégia"
 python3 safety.py enable
 ```
-Liga/desliga o arquivo `/tmp/mercado_trader.disabled`. Enquanto ativo,
-`alerts.py` bloqueia **antes** de calcular o sinal e `on_signal` recusa entradas.
-Posições abertas continuam protegidas por SL/TP e pelo trailing.
+Liga/desliga o kill-switch (arquivo `TRADING_DISABLED` na **raiz do projeto**).
+Enquanto ativo, `alerts.py` bloqueia **antes** de calcular o sinal e `on_signal`
+recusa entradas. Posições abertas continuam protegidas por SL/TP e pelo trailing.
 
-### 3. Concorrência (`flock`)
-`run_alerts.sh`, `run_trader.sh` e o dashboard disputam **um único executor**
-(`/tmp/mercado_trader.exec.lock`). Se outro processo já está rodando, este tick é
-**ignorado** — nunca há fila de ordens atrasadas nem ordem duplicada.
+### 3. Concorrência (lock de execução)
+`run_trader.sh` e o dashboard disputam **um único executor**
+(`/tmp/mercado_trader.exec.lock`, camada Python em `safety.execution_lock`).
+Se outro processo já está rodando, este tick é **ignorado** — nunca há fila de
+ordens atrasadas nem ordem duplicada.
 
 ### 4. Validação de margem e tamanho
 Antes de enviar qualquer ordem: `order_check()` (retcode 10004+), clamp dos stops
@@ -322,24 +326,30 @@ ler o histórico** de deals do dia (fail-safe).
 
 ### 5. Watchdog (24/7)
 ```bash
-python3 watchdog.py --check     # só diagnostica
-python3 watchdog.py             # diagnostica + reinicia o que caiu + alerta no Telegram
+python3 robot_watchdog.py --check     # só diagnostica
+python3 robot_watchdog.py             # diagnostica + reinicia + fecha posição nua
 ```
 Checa a cada minuto: porta do bridge (18812), sessão/conta logada, dashboard,
-log do cron fresco, **posições sem SL/TP** e o estado do kill-switch.
+log do cron fresco, **posições sem SL/TP (fecha)** e o estado do kill-switch.
 
 ### 6. Escopo: `magic` do robô
 Todas as posições são filtradas por `ROBOT_MAGIC = 20260805`. O robô **nunca**
 conta, altera ou fecha posições manuais ou de outro EA. Diagnóstico de todas:
 `bridge.positions(magic=None)`.
 
+### 7. Drawdown máximo (pico de equity)
+Se a equity cair `max_drawdown_pct` (padrão **5%**) desde o pico registrado em
+`.equity_peak.json`, as entradas são bloqueadas e o kill-switch é ligado
+automaticamente. Recuperar exige `python3 safety.py enable` (decisão humana).
+
 ### Checklist antes de ligar dinheiro de verdade
-1. `python3 test_realtime.py` → 14/14.
+1. `python3 test_realtime.py` → todos os testes passam (17 checks).
 2. `./start_mt5.sh status` → porta + conta OK, e o **modo está correto**.
-3. `export ALLOW_LIVE_TRADING=1` no ambiente do cron.
+3. `export ALLOW_LIVE_TRADING=1` no ambiente do cron (o crontab de exemplo já
+   inclui a variável na linha do `run_trader.sh`).
 4. `bash run_trader.sh` e ler `/tmp/trader.log` — confirme que sinal aparece
    (não só "⚪ Neutro") e que o lock está ativo.
-5. `python3 safety.py status` → `habilitado`.
+5. `python3 safety.py status` → `TRADING LIGADO`.
 6. Risco: `--risk-pct 0.25` (0,25% por trade) e `--max-open 1` como padrão;
    suba só depois de ver o diário de consistência fechando no azul.
 
@@ -366,7 +376,7 @@ conta, altera ou fecha posições manuais ou de outro EA. Diagnóstico de todas:
 ```
 forex_dashboard/
 ├── app.py              # Interface Streamlit (parâmetros, backtest, ML, WFO, demo, alertas)
-├── data_provider.py    # Fonte de dados (AwesomeAPI tempo real / yfinance / CSV)
+├── data_provider.py    # Fonte de dados (MT5 / AwesomeAPI / yfinance / CSV)
 ├── indicators.py       # RSI, MACD, médias, ATR, Bollinger, ADX (fórmulas próprias)
 ├── model.py            # Sinais por regra (incl. Fimathe, 3_9_20, pullback) + filtros + ML walk-forward
 ├── backtest.py         # Backtest com spread, swap, risco %, SL/TP, trailing, métricas
@@ -376,8 +386,12 @@ forex_dashboard/
 ├── alerts.py           # Alertas Telegram + execução MT5 standalone (cron)
 ├── journal.py          # Diário de consistência (zonas, plano seguido, métricas em R)
 ├── mt5_bridge.py       # Client RPyC mínimo para o MT5 sob Wine (porta 18812)
+├── safety.py           # Kill-switch, lock de execução, JSON atômico
+├── robot_watchdog.py   # Watchdog 24/7 (cron a cada minuto)
+├── pullback_liquidity_strategy.py  # Estratégia PLS + risk_guard (daily-loss, drawdown)
 ├── dashboard_ui.py     # Estilo/UI do painel
 ├── test_pipeline.py    # Teste de sanidade com dados sintéticos
+├── test_realtime.py    # Regressões das correções para conta real (17+ checks)
 ├── run_trader.sh       # Robô: executa sinais no MT5 via cron
 ├── run_alerts.sh       # Alerta de sinal no Telegram via cron
 └── requirements.txt
@@ -399,10 +413,6 @@ forex_dashboard/
 
 ## O que ainda NÃO existe (próxima etapa)
 
-- **Live nas features novas** — o Fimathe e a confirmação ao vivo já funcionam
-  no **demo e no MT5 demo**, mas a execução `LiveBroker` real (corretora
-  regulada, OANDA/etc.) ainda não existe: a interface `Broker` em `executor.py`
-  está pronta, falta plugar.
 - **Dados M5 confiáveis** — o Yahoo não entrega; a AwesomeAPI resolve em tempo
   real para os pares e timeframes que ela suporta. Para M5 com histórico mais
   longo que ~30 dias, use CSV do MetaTrader/Dukascopy (a camada `data_provider`
@@ -412,3 +422,5 @@ forex_dashboard/
   edge.
 - **Slippage real, requotes e downtime** — o modo demo simula slippage, mas o
   resto depende da corretora real.
+- **CI commitado** — `.github/workflows/ci.yml` e `tests/` existem localmente
+  mas ainda não foram `git add`/commitados (o GitHub Actions não roda até isso).
